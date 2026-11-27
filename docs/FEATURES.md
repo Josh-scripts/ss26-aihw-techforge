@@ -7,3 +7,4 @@
 | `STREAM_MV` | `XTC_NO_STREAM_MV` | Adds `CUSTOM-2` streaming 4-row dot-product engine (`XSDOT4`) reading weights at 16 bytes/cycle from DTCM Port B against register-resident `x` in `V4..V11`. |
 | `ATTN_OPT` | `XTC_NO_ATTN_OPT` | Reuses XSDOT4 for attention score and probability-value computation. Reduces repeated vector loads and instruction overhead. Depends on STREAM_MV. |
 | `FAST_RQ` | `XTC_NO_FAST_RQ` | Uses parallel low-half and high-half signed multipliers with pipelined requantization, reducing XRQ latency from 10 to 6 cycles while preserving exact arithmetic. |
+| `CLOCK_OPT` | `XTC_NO_CLOCK_OPT` | Replaces binary-indexed dual-port CPU register-file reads with one-hot decoding and parallel OR reduction. Reduces clock period from 17.613 ns to 10.592 ns without increasing execution cycles. |

@@ -1344,27 +1344,115 @@ module picorv32 #(
 			cpuregs[latched_rd] <= cpuregs_wrdata;
 `endif
 	end
+`ifndef XTC_NO_CLOCK_OPT
+`ifndef RISCV_FORMAL_BLACKBOX_REGS
 
-	always @* begin
-		decoded_rs = 'bx;
-		if (ENABLE_REGS_DUALPORT) begin
-`ifndef RISCV_FORMAL_BLACKBOX_REGS
-			cpuregs_rs1 = decoded_rs1 ? cpuregs[decoded_rs1] : 0;
-			cpuregs_rs2 = decoded_rs2 ? cpuregs[decoded_rs2] : 0;
-`else
-			cpuregs_rs1 = decoded_rs1 ? $anyseq : 0;
-			cpuregs_rs2 = decoded_rs2 ? $anyseq : 0;
+    // Phase 2 CLOCK_OPT:
+    // One-hot register file read architecture.
+    wire [31:0] rf_oh_data1;
+    wire [31:0] rf_oh_data2;
+
+    genvar rf_row, rf_bit, rf_col;
+
+    generate
+        if (regfile_size == 32 &&
+            regindex_bits == 5) begin : gen_rf_onehot
+
+            wire [31:1] rf_sel1;
+            wire [31:1] rf_sel2;
+
+            // Decode each register address.
+            // Register zero is intentionally excluded.
+            for (rf_row = 1; rf_row < 32;
+                 rf_row = rf_row + 1) begin : gen_select
+
+                localparam [4:0] RF_ADDR = rf_row[4:0];
+
+                assign rf_sel1[rf_row] =
+                    (decoded_rs1 == RF_ADDR);
+
+                assign rf_sel2[rf_row] =
+                    (decoded_rs2 == RF_ADDR);
+
+            end
+
+            // Parallel read ports with OR reduction.
+            for (rf_bit = 0; rf_bit < 32;
+                 rf_bit = rf_bit + 1) begin : gen_read
+
+                wire [30:0] rf_masked1;
+                wire [30:0] rf_masked2;
+
+                for (rf_col = 1; rf_col < 32;
+                     rf_col = rf_col + 1) begin : gen_mask
+
+                    assign rf_masked1[rf_col-1] =
+                        cpuregs[rf_col][rf_bit] &
+                        rf_sel1[rf_col];
+
+                    assign rf_masked2[rf_col-1] =
+                        cpuregs[rf_col][rf_bit] &
+                        rf_sel2[rf_col];
+
+                end
+
+                assign rf_oh_data1[rf_bit] =
+                    |rf_masked1;
+
+                assign rf_oh_data2[rf_bit] =
+                    |rf_masked2;
+
+            end
+
+        end else begin : gen_rf_original
+
+            // Preserve other register-file configurations.
+            assign rf_oh_data1 =
+                decoded_rs1 ? cpuregs[decoded_rs1] : 0;
+
+            assign rf_oh_data2 =
+                decoded_rs2 ? cpuregs[decoded_rs2] : 0;
+
+        end
+    endgenerate
+
 `endif
-		end else begin
-			decoded_rs = (cpu_state == cpu_state_ld_rs2) ? decoded_rs2 : decoded_rs1;
-`ifndef RISCV_FORMAL_BLACKBOX_REGS
-			cpuregs_rs1 = decoded_rs ? cpuregs[decoded_rs] : 0;
-`else
-			cpuregs_rs1 = decoded_rs ? $anyseq : 0;
 `endif
-			cpuregs_rs2 = cpuregs_rs1;
-		end
-	end
+always @* begin
+    decoded_rs = 'bx;
+
+    if (ENABLE_REGS_DUALPORT) begin
+
+`ifndef RISCV_FORMAL_BLACKBOX_REGS
+
+`ifndef XTC_NO_CLOCK_OPT
+        cpuregs_rs1 = rf_oh_data1;
+        cpuregs_rs2 = rf_oh_data2;
+`else
+        cpuregs_rs1 = decoded_rs1 ? cpuregs[decoded_rs1] : 0;
+        cpuregs_rs2 = decoded_rs2 ? cpuregs[decoded_rs2] : 0;
+`endif
+
+`else
+        cpuregs_rs1 = decoded_rs1 ? $anyseq : 0;
+        cpuregs_rs2 = decoded_rs2 ? $anyseq : 0;
+`endif
+
+    end else begin
+
+        decoded_rs = (cpu_state == cpu_state_ld_rs2)
+                     ? decoded_rs2 : decoded_rs1;
+
+`ifndef RISCV_FORMAL_BLACKBOX_REGS
+        cpuregs_rs1 = decoded_rs ? cpuregs[decoded_rs] : 0;
+`else
+        cpuregs_rs1 = decoded_rs ? $anyseq : 0;
+`endif
+
+        cpuregs_rs2 = cpuregs_rs1;
+
+    end
+end
 `else
 	wire[31:0] cpuregs_rdata1;
 	wire[31:0] cpuregs_rdata2;
