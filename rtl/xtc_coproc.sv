@@ -67,23 +67,54 @@ module xtc_coproc (
   output logic [3:0]   trace_vd_idx,
   output logic [127:0] trace_vd_data
 );
-  // The stub uses none of its inputs.
-  /* verilator lint_off UNUSEDSIGNAL */
-  wire unused = &{1'b0, clk, rst_n, pcpi_valid, pcpi_insn, pcpi_rs1, pcpi_rs2, dtcm_b_rdata};
-  /* verilator lint_on UNUSEDSIGNAL */
+    logic [127:0] vregs [0:15];
+  logic         load_pending;
 
-  assign pcpi_wr        = 1'b0;
-  assign pcpi_rd        = 32'h0;
-  assign pcpi_wait      = 1'b0;
-  assign pcpi_ready     = 1'b0;
+  wire [6:0] opcode = pcpi_insn[6:0];
+  wire [2:0] funct3 = pcpi_insn[14:12];
+  wire [6:0] funct7 = pcpi_insn[31:25];
+  wire [4:0] rd     = pcpi_insn[11:7];
+  wire [4:0] rs1    = pcpi_insn[19:15];
+  wire [4:0] rs2    = pcpi_insn[24:20];
+  wire [3:0] vs     = funct7[3:0];
+  wire [1:0] lane   = funct7[5:4];
 
-  assign dtcm_b_req     = 1'b0;
-  assign dtcm_b_we      = 1'b0;
-  assign dtcm_b_addr    = 32'h0;
-  assign dtcm_b_wdata   = 128'h0;
-  assign dtcm_b_wmask   = 16'h0;
+  wire start = rst_n && pcpi_valid && !load_pending;
 
-  assign trace_vd_valid = 1'b0;
-  assign trace_vd_idx   = 4'h0;
-  assign trace_vd_data  = 128'h0;
+  wire xld = start && opcode == 7'h0b && funct3 == 3'd0
+                   && funct7 == 7'd0 && !rd[4];
+  wire xst = start && opcode == 7'h2b && funct3 == 3'd0
+                   && funct7[6:4] == 3'd0 && rd == 5'd0;
+  wire xbc = start && opcode == 7'h0b && funct3 == 3'd1
+                   && funct7 == 7'd0 && rs2 == 5'd0 && !rd[4];
+  wire xmv = start && opcode == 7'h2b && funct3 == 3'd1
+                   && !funct7[6] && rs1 == 5'd0 && rs2 == 5'd0;
+  wire load_done = rst_n && pcpi_valid && load_pending;
+
+  assign dtcm_b_req   = xld || xst;
+  assign dtcm_b_we    = xst;
+  assign dtcm_b_addr  = (pcpi_rs1 + pcpi_rs2) & 32'hfffffff0;
+  assign dtcm_b_wdata = xst ? vregs[vs] : 128'd0;
+  assign dtcm_b_wmask = xst ? 16'hffff : 16'd0;
+
+  assign pcpi_wait  = xld;
+  assign pcpi_ready = load_done || xst || xbc || xmv;
+  assign pcpi_wr    = xmv;
+  assign pcpi_rd    = xmv ? vregs[vs][32 * lane +: 32] : 32'd0;
+
+  assign trace_vd_valid = load_done || xbc;
+  assign trace_vd_idx   = rd[3:0];
+  assign trace_vd_data  = load_done ? dtcm_b_rdata : {4{pcpi_rs1}};
+
+  always_ff @(posedge clk) begin
+    if (!rst_n) begin
+      load_pending <= 1'b0;
+      for (int i = 0; i < 16; i++)
+        vregs[i] <= 128'd0;
+    end else begin
+      load_pending <= xld;
+      if (trace_vd_valid)
+        vregs[rd[3:0]] <= trace_vd_data;
+    end
+  end
 endmodule
