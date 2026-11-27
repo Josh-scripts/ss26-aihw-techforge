@@ -3,19 +3,10 @@
 //   0x0000_0000  ITCM   64 KB   code and read-only data
 //   0x1000_0000  DTCM  256 KB   data; port A = core (32-bit), port B = coprocessor (128-bit)
 //   0x2000_0000  MMIO   16 B    UART, HALT, CYCLES, PROFILE (see mmio.sv)
-//
-// The core has one native memory bus. Every access takes 2 cycles: the request goes to
-// the selected memory in the cycle mem_valid rises, and mem_ready comes back with the
-// data in the next cycle. An access outside the three regions completes with rdata = 0
-// and raises dbg_bad_access, which the harness reports as an error.
-//
-// The dbg_* outputs feed the simulation harness. They are only driven when the design
-// is built with +define+RISCV_FORMAL (which also turns on PicoRV32's RVFI port);
-// otherwise they are tied to 0 and synthesis removes the logic behind them.
 module soc_top (
   input  logic         clk,
   input  logic         rst_n,
-  output logic         trap,              // core stopped on an illegal instruction or misaligned access
+  output logic         trap,
 
   // MMIO events (one-cycle pulses)
   output logic         uart_valid,
@@ -26,25 +17,31 @@ module soc_top (
   output logic [31:0]  prof_id,
 
   // simulation-only commit trace
-  output logic         dbg_retire,        // one instruction retired this cycle
-  output logic         dbg_retire_trap,   // ... and it trapped instead of completing
+  output logic         dbg_retire,
+  output logic         dbg_retire_trap,
   output logic [31:0]  dbg_pc,
   output logic [31:0]  dbg_insn,
-  output logic [4:0]   dbg_rd,            // 0 if no integer register was written
+  output logic [4:0]   dbg_rd,
   output logic [31:0]  dbg_rd_data,
-  output logic         dbg_vd_valid,      // straight from xtc_coproc (see its header)
+  output logic         dbg_vd_valid,
   output logic [3:0]   dbg_vd_idx,
   output logic [127:0] dbg_vd_data,
-  output logic         dbg_bad_access,    // one-cycle pulse: access to an unmapped address
+  output logic         dbg_bad_access,
   output logic [31:0]  dbg_bad_addr
 );
   // ---------------- core ----------------
   logic        mem_valid, mem_ready;
   /* verilator lint_off UNUSEDSIGNAL */
-  logic        mem_instr;                                 // fetch vs data: not needed here
+  logic        mem_instr;
   /* verilator lint_on UNUSEDSIGNAL */
   logic [31:0] mem_addr, mem_wdata, mem_rdata;
   logic [3:0]  mem_wstrb;
+
+`ifndef XTC_NO_CORE_OPT
+  logic        mem_la_read, mem_la_write;
+  logic [31:0] mem_la_addr, mem_la_wdata;
+  logic [3:0]  mem_la_wstrb;
+`endif
 
   logic        pcpi_valid, pcpi_wr, pcpi_wait, pcpi_ready;
   logic [31:0] pcpi_insn, pcpi_rs1, pcpi_rs2, pcpi_rd;
@@ -55,19 +52,19 @@ module soc_top (
   logic [4:0]  rvfi_rd_addr;
 `endif
 
-  // IRQs stay off: with ENABLE_IRQ PicoRV32 decodes its own getq/setq/maskirq/timer
-  // instructions in opcode 0x0B, which belongs to Xtc (CUSTOM-0).
-  // Counters stay off: rdcycle/rdinstret are not part of the SoC ISA and must trap,
-  // exactly as on the ISS. Use the MMIO cycle counter instead.
   picorv32 #(
-    .ENABLE_MUL     (1),
-    .ENABLE_DIV     (1),
-    .ENABLE_PCPI    (1),
-    .ENABLE_IRQ     (0),
-    .ENABLE_IRQ_QREGS (0),
+`ifndef XTC_NO_CORE_OPT
+    .BARREL_SHIFTER    (1),
+    .ENABLE_FAST_MUL   (1),
+`endif
+    .ENABLE_MUL        (1),
+    .ENABLE_DIV        (1),
+    .ENABLE_PCPI       (1),
+    .ENABLE_IRQ        (0),
+    .ENABLE_IRQ_QREGS  (0),
     .ENABLE_COUNTERS   (0),
     .ENABLE_COUNTERS64 (0),
-    .PROGADDR_RESET (32'h0000_0000)
+    .PROGADDR_RESET    (32'h0000_0000)
   ) u_cpu (
     .clk        (clk),
     .resetn     (rst_n),
@@ -79,11 +76,19 @@ module soc_top (
     .mem_wdata  (mem_wdata),
     .mem_wstrb  (mem_wstrb),
     .mem_rdata  (mem_rdata),
+`ifndef XTC_NO_CORE_OPT
+    .mem_la_read  (mem_la_read),
+    .mem_la_write (mem_la_write),
+    .mem_la_addr  (mem_la_addr),
+    .mem_la_wdata (mem_la_wdata),
+    .mem_la_wstrb (mem_la_wstrb),
+`else
     .mem_la_read  (),
     .mem_la_write (),
     .mem_la_addr  (),
     .mem_la_wdata (),
     .mem_la_wstrb (),
+`endif
     .pcpi_valid (pcpi_valid),
     .pcpi_insn  (pcpi_insn),
     .pcpi_rs1   (pcpi_rs1),
@@ -130,15 +135,27 @@ module soc_top (
   );
 
   // ---------------- address decode ----------------
-  wire sel_itcm = mem_addr[31:16] == 16'h0000;
-  wire sel_dtcm = mem_addr[31:18] == 14'h0400;          // 0x1000_0000 .. 0x1003_FFFF
-  wire sel_mmio = mem_addr[31:4]  == 28'h200_0000;      // 0x2000_0000 .. 0x2000_000F
-
-  // A request is issued in the first cycle of mem_valid; mem_ready follows one cycle later.
   logic ready_q;
-  wire  req = mem_valid && !ready_q;
 
-  logic [1:0] sel_q;                                     // which region answered: 0 itcm, 1 dtcm, 2 mmio, 3 none
+`ifndef XTC_NO_CORE_OPT
+  wire        la_req    = rst_n && (mem_la_read || mem_la_write);
+  wire        fb_req    = mem_valid && !ready_q;
+  wire        req       = la_req || fb_req;
+  wire [31:0] bus_addr  = la_req ? mem_la_addr  : mem_addr;
+  wire [31:0] bus_wdata = la_req ? mem_la_wdata : mem_wdata;
+  wire [3:0]  bus_wstrb = la_req ? (mem_la_write ? mem_la_wstrb : 4'h0) : mem_wstrb;
+`else
+  wire        req       = mem_valid && !ready_q;
+  wire [31:0] bus_addr  = mem_addr;
+  wire [31:0] bus_wdata = mem_wdata;
+  wire [3:0]  bus_wstrb = mem_wstrb;
+`endif
+
+  wire sel_itcm = bus_addr[31:16] == 16'h0000;
+  wire sel_dtcm = bus_addr[31:18] == 14'h0400;          // 0x1000_0000 .. 0x1003_FFFF
+  wire sel_mmio = bus_addr[31:4]  == 28'h200_0000;      // 0x2000_0000 .. 0x2000_000F
+
+  logic [1:0] sel_q;
   always_ff @(posedge clk) begin
     if (!rst_n) ready_q <= 1'b0;
     else        ready_q <= req;
@@ -159,7 +176,7 @@ module soc_top (
   // ---------------- memories ----------------
   logic         dtcm_b_req, dtcm_b_we;
   /* verilator lint_off UNUSEDSIGNAL */
-  logic [31:0]  dtcm_b_addr;                             // only bits [17:4] reach the DTCM
+  logic [31:0]  dtcm_b_addr;
   /* verilator lint_on UNUSEDSIGNAL */
   logic [127:0] dtcm_b_wdata, dtcm_b_rdata;
   logic [15:0]  dtcm_b_wmask;
@@ -167,18 +184,18 @@ module soc_top (
   itcm u_itcm (
     .clk   (clk),
     .en    (req && sel_itcm),
-    .wstrb (mem_wstrb),
-    .addr  (mem_addr[15:0]),
-    .wdata (mem_wdata),
+    .wstrb (bus_wstrb),
+    .addr  (bus_addr[15:0]),
+    .wdata (bus_wdata),
     .rdata (itcm_rdata)
   );
 
   dtcm u_dtcm (
     .clk     (clk),
     .a_en    (req && sel_dtcm),
-    .a_wstrb (mem_wstrb),
-    .a_addr  (mem_addr[17:0]),
-    .a_wdata (mem_wdata),
+    .a_wstrb (bus_wstrb),
+    .a_addr  (bus_addr[17:0]),
+    .a_wdata (bus_wdata),
     .a_rdata (dtcm_rdata),
     .b_en    (dtcm_b_req),
     .b_we    (dtcm_b_we),
@@ -192,9 +209,9 @@ module soc_top (
     .clk        (clk),
     .rst_n      (rst_n),
     .en         (req && sel_mmio),
-    .wstrb      (mem_wstrb),
-    .addr       (mem_addr[3:0]),
-    .wdata      (mem_wdata),
+    .wstrb      (bus_wstrb),
+    .addr       (bus_addr[3:0]),
+    .wdata      (bus_wdata),
     .rdata      (mmio_rdata),
     .uart_valid (uart_valid),
     .uart_data  (uart_data),
@@ -205,7 +222,7 @@ module soc_top (
   );
 
   // ---------------- coprocessor ----------------
-  /* verilator lint_off UNUSEDSIGNAL */                    // unused unless RISCV_FORMAL
+  /* verilator lint_off UNUSEDSIGNAL */
   logic         trace_vd_valid;
   logic [3:0]   trace_vd_idx;
   logic [127:0] trace_vd_data;
@@ -239,7 +256,7 @@ module soc_top (
   logic [31:0] bad_addr_q;
   always_ff @(posedge clk) begin
     bad_q <= rst_n && req && !(sel_itcm || sel_dtcm || sel_mmio);
-    if (req) bad_addr_q <= mem_addr;
+    if (req) bad_addr_q <= bus_addr;
   end
   assign dbg_retire      = rvfi_valid;
   assign dbg_retire_trap = rvfi_trap;
