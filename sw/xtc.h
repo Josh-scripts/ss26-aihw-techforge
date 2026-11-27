@@ -128,4 +128,13 @@ static inline uint32_t xisqrt(uint32_t rs1) {
                      : : "i"(vd), "i"(vs), "r"((uint32_t)(rs1)))
 #endif
 
+#ifndef XTC_NO_STREAM_MV
+/* CUSTOM-2 (0x5B, funct3=2): Stream 4 weight rows from DTCM against V4..V(4+nchunks-1) */
+#define XSDOT4(vd, w_ptr, stride, nchunks, acc) \
+    __asm__ volatile(".insn r 0x5B, 2, %1, x%0, %2, %3" \
+                     : : "i"(vd), "i"(acc), "r"((uint32_t)(w_ptr)), \
+                         "r"((uint32_t)((((stride) & 0xFFF) << 4) | (((nchunks) - 1) & 0xF))) \
+                     : "memory")
+#endif
+
 #endif /* XTC_H */

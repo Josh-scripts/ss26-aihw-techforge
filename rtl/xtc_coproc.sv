@@ -55,6 +55,7 @@ module xtc_coproc (
 
     wire is_c0 = (opcode == 7'b0001011); // CUSTOM-0 (0x0B)
     wire is_c1 = (opcode == 7'b0101011); // CUSTOM-1 (0x2B)
+    wire is_c2 = (opcode == 7'b1011011); // CUSTOM-2 (0x5B)
 
     wire dec_xld    = is_c0 && (funct3 == 3'b000) && !rd[4] && (funct7 == 7'd0);
     wire dec_xbcw   = is_c0 && (funct3 == 3'b001) && !rd[4] && (funct7 == 7'd0) && (rs2 == 5'd0);
@@ -71,7 +72,6 @@ module xtc_coproc (
     wire dec_xisqrt = is_c1 && (funct3 == 3'b101) && (funct7 == 7'd0) && (rs2 == 5'd0);
 
 `ifndef XTC_NO_SOFTMAX_OPT
-    wire is_c2       = (opcode == 7'b1011011); // CUSTOM-2 (0x5B)
     wire dec_xmaskz  = is_c2 && (funct3 == 3'b000) && !rd[4] && (funct7[6:4] == 3'd0) && (rs2 == 5'd0);
     wire dec_xsmnorm = is_c2 && (funct3 == 3'b001) && !rd[4] && (funct7[6:4] == 3'd0) && (rs2 == 5'd0);
 `else
@@ -79,22 +79,29 @@ module xtc_coproc (
     wire dec_xsmnorm = 1'b0;
 `endif
 
+`ifndef XTC_NO_STREAM_MV
+    wire dec_xsdot4  = is_c2 && (funct3 == 3'b010) && !rd[4] && (funct7[6:1] == 6'd0);
+`else
+    wire dec_xsdot4  = 1'b0;
+`endif
+
     wire valid_insn = dec_xld | dec_xbcw | dec_xmac4 | dec_xaddb | dec_xrq | dec_xexp |
                       dec_xst | dec_xmvx | dec_xmax  | dec_xsum  | dec_xrcp | dec_xisqrt |
-                      dec_xmaskz | dec_xsmnorm;
+                      dec_xmaskz | dec_xsmnorm | dec_xsdot4;
 
     // =========================================================================
     // FSM & Shared Pipeline / Iterative Registers
     // =========================================================================
-    typedef enum logic [2:0] {
-        S_IDLE    = 3'd0,
-        S_XLD_CAP = 3'd1,
-        S_MAC_S2  = 3'd2,
-        S_RQ      = 3'd3,
-        S_RCP     = 3'd4,
-        S_ISQRT   = 3'd5,
-        S_DONE    = 3'd6,
-        S_SMNORM  = 3'd7
+    typedef enum logic [3:0] {
+        S_IDLE    = 4'd0,
+        S_XLD_CAP = 4'd1,
+        S_MAC_S2  = 4'd2,
+        S_RQ      = 4'd3,
+        S_RCP     = 4'd4,
+        S_ISQRT   = 4'd5,
+        S_DONE    = 4'd6,
+        S_SMNORM  = 4'd7,
+        S_SDOT    = 4'd8
     } state_t;
 
     state_t      state;
@@ -117,6 +124,23 @@ module xtc_coproc (
 
 `ifndef XTC_NO_SOFTMAX_OPT
     logic [95:0]        sm_buf_q;
+`endif
+
+`ifndef XTC_NO_STREAM_MV
+    logic [31:0]        sdot_addr_q;
+    logic [31:0]        sdot_row_base_q;
+    logic [11:0]        sdot_stride_q;
+    logic [3:0]         sdot_nchunks_m1_q;
+    logic [1:0]         sdot_row_q;
+    logic [3:0]         sdot_k_q;
+    logic               sdot_req_done_q;
+    logic               sdot_d1_valid_q;
+    logic [1:0]         sdot_d1_row_q;
+    logic [3:0]         sdot_d1_k_q;
+    logic               sdot_d2_valid_q;
+    logic [1:0]         sdot_d2_row_q;
+    logic signed [17:0] sdot_p_q [0:3];
+    logic [31:0]        sdot_acc_q [0:3];
 `endif
 
     // XRCP iterative restoring divider registers
@@ -519,6 +543,49 @@ module xtc_coproc (
 `endif
 
     // =========================================================================
+    // 11. Phase 2 STREAM_MV: XSDOT4 (16 bytes/cycle streamed 4-row dot product)
+    // =========================================================================
+`ifndef XTC_NO_STREAM_MV
+    wire [3:0]         sdot_x_idx = 4'd4 + sdot_d1_k_q;
+    wire [127:0]       sdot_x_vec = vrf[sdot_x_idx];
+    wire signed [17:0] sdot_p_comb [0:3];
+
+    genvar gsd;
+    generate
+        for (gsd = 0; gsd < 4; gsd = gsd + 1) begin : gen_sdot_grp
+            wire signed [7:0] sa0 = sdot_x_vec[(gsd*4+0)*8 +: 8];
+            wire signed [7:0] sa1 = sdot_x_vec[(gsd*4+1)*8 +: 8];
+            wire signed [7:0] sa2 = sdot_x_vec[(gsd*4+2)*8 +: 8];
+            wire signed [7:0] sa3 = sdot_x_vec[(gsd*4+3)*8 +: 8];
+
+            wire signed [7:0] sb0 = dtcm_b_rdata[(gsd*4+0)*8 +: 8];
+            wire signed [7:0] sb1 = dtcm_b_rdata[(gsd*4+1)*8 +: 8];
+            wire signed [7:0] sb2 = dtcm_b_rdata[(gsd*4+2)*8 +: 8];
+            wire signed [7:0] sb3 = dtcm_b_rdata[(gsd*4+3)*8 +: 8];
+
+            wire signed [15:0] sp0 = $signed({{8{sa0[7]}}, sa0}) * $signed({{8{sb0[7]}}, sb0});
+            wire signed [15:0] sp1 = $signed({{8{sa1[7]}}, sa1}) * $signed({{8{sb1[7]}}, sb1});
+            wire signed [15:0] sp2 = $signed({{8{sa2[7]}}, sa2}) * $signed({{8{sb2[7]}}, sb2});
+            wire signed [15:0] sp3 = $signed({{8{sa3[7]}}, sa3}) * $signed({{8{sb3[7]}}, sb3});
+
+            wire signed [16:0] ss01 = $signed({sp0[15], sp0}) + $signed({sp1[15], sp1});
+            wire signed [16:0] ss23 = $signed({sp2[15], sp2}) + $signed({sp3[15], sp3});
+            assign sdot_p_comb[gsd] = $signed({ss01[16], ss01}) + $signed({ss23[16], ss23});
+        end
+    endgenerate
+
+    wire signed [18:0] sdot_t01   = $signed({sdot_p_q[0][17], sdot_p_q[0]}) +
+                                    $signed({sdot_p_q[1][17], sdot_p_q[1]});
+    wire signed [18:0] sdot_t23   = $signed({sdot_p_q[2][17], sdot_p_q[2]}) +
+                                    $signed({sdot_p_q[3][17], sdot_p_q[3]});
+    wire signed [19:0] sdot_dot20 = $signed({sdot_t01[18], sdot_t01}) +
+                                    $signed({sdot_t23[18], sdot_t23});
+    wire [31:0]        sdot_dot32 = {{12{sdot_dot20[19]}}, sdot_dot20};
+    wire               sdot_done  = sdot_req_done_q && !sdot_d1_valid_q && !sdot_d2_valid_q;
+    wire [127:0]       sdot_res   = {sdot_acc_q[3], sdot_acc_q[2], sdot_acc_q[1], sdot_acc_q[0]};
+`endif
+
+    // =========================================================================
     // Combinational Outputs (PCPI, DTCM Port B, Trace)
     // =========================================================================
     always_comb begin
@@ -587,7 +654,6 @@ module xtc_coproc (
                         pcpi_wr    = 1'b1;
                         pcpi_rd    = xsum_res;
                     end else begin
-                        // Multi-cycle ops: XMAC4, XRQ, XRCP, XISQRT, XSMNORM
                         pcpi_wait = 1'b1;
                     end
                 end
@@ -631,6 +697,24 @@ module xtc_coproc (
             end
 `endif
 
+`ifndef XTC_NO_STREAM_MV
+            S_SDOT: begin
+                if (sdot_done) begin
+                    pcpi_ready     = 1'b1;
+                    trace_vd_valid = 1'b1;
+                    trace_vd_idx   = vd_q;
+                    trace_vd_data  = sdot_res;
+                end else begin
+                    pcpi_wait = 1'b1;
+                    if (!sdot_req_done_q) begin
+                        dtcm_b_req  = 1'b1;
+                        dtcm_b_we   = 1'b0;
+                        dtcm_b_addr = sdot_addr_q;
+                    end
+                end
+            end
+`endif
+
             S_RCP, S_ISQRT: begin
                 pcpi_wait = 1'b1;
             end
@@ -667,6 +751,24 @@ module xtc_coproc (
 `ifndef XTC_NO_SOFTMAX_OPT
             sm_buf_q    <= 96'd0;
 `endif
+`ifndef XTC_NO_STREAM_MV
+            sdot_addr_q       <= 32'd0;
+            sdot_row_base_q   <= 32'd0;
+            sdot_stride_q     <= 12'd0;
+            sdot_nchunks_m1_q <= 4'd0;
+            sdot_row_q        <= 2'd0;
+            sdot_k_q          <= 4'd0;
+            sdot_req_done_q   <= 1'b0;
+            sdot_d1_valid_q   <= 1'b0;
+            sdot_d1_row_q     <= 2'd0;
+            sdot_d1_k_q       <= 4'd0;
+            sdot_d2_valid_q   <= 1'b0;
+            sdot_d2_row_q     <= 2'd0;
+            for (i = 0; i < 4; i = i + 1) begin
+                sdot_p_q[i]   <= 18'sd0;
+                sdot_acc_q[i] <= 32'd0;
+            end
+`endif
             div_d_q     <= 32'd0;
             div_rem_q   <= 32'd0;
             div_quot_q  <= 31'd0;
@@ -699,6 +801,30 @@ module xtc_coproc (
                             rq_m_q <= $signed(pcpi_rs1);
                             cnt_q  <= 5'd0;
                             state  <= S_SMNORM;
+`endif
+`ifndef XTC_NO_STREAM_MV
+                        end else if (dec_xsdot4) begin
+                            sdot_addr_q       <= {pcpi_rs1[31:4], 4'b0000};
+                            sdot_row_base_q   <= {pcpi_rs1[31:4], 4'b0000};
+                            sdot_stride_q     <= pcpi_rs2[15:4];
+                            sdot_nchunks_m1_q <= pcpi_rs2[3:0];
+                            sdot_row_q        <= 2'd0;
+                            sdot_k_q          <= 4'd0;
+                            sdot_req_done_q   <= 1'b0;
+                            sdot_d1_valid_q   <= 1'b0;
+                            sdot_d2_valid_q   <= 1'b0;
+                            if (funct7[0]) begin
+                                sdot_acc_q[0] <= vrf[vd][31:0];
+                                sdot_acc_q[1] <= vrf[vd][63:32];
+                                sdot_acc_q[2] <= vrf[vd][95:64];
+                                sdot_acc_q[3] <= vrf[vd][127:96];
+                            end else begin
+                                sdot_acc_q[0] <= 32'd0;
+                                sdot_acc_q[1] <= 32'd0;
+                                sdot_acc_q[2] <= 32'd0;
+                                sdot_acc_q[3] <= 32'd0;
+                            end
+                            state <= S_SDOT;
 `endif
                         end else if (dec_xmac4) begin
                             for (i = 0; i < 16; i = i + 1)
@@ -810,6 +936,50 @@ module xtc_coproc (
                             state     <= S_IDLE;
                         end
                     endcase
+                end
+`endif
+
+`ifndef XTC_NO_STREAM_MV
+                S_SDOT: begin
+                    if (sdot_done) begin
+                        vrf[vd_q] <= sdot_res;
+                        state     <= S_IDLE;
+                    end else begin
+                        // Stage 0 -> Stage 1
+                        if (!sdot_req_done_q) begin
+                            sdot_d1_valid_q <= 1'b1;
+                            sdot_d1_row_q   <= sdot_row_q;
+                            sdot_d1_k_q     <= sdot_k_q;
+                            if (sdot_k_q == sdot_nchunks_m1_q) begin
+                                if (sdot_row_q == 2'd3) begin
+                                    sdot_req_done_q <= 1'b1;
+                                end else begin
+                                    sdot_row_q      <= sdot_row_q + 2'd1;
+                                    sdot_k_q        <= 4'd0;
+                                    sdot_row_base_q <= sdot_row_base_q + {20'd0, sdot_stride_q};
+                                    sdot_addr_q     <= sdot_row_base_q + {20'd0, sdot_stride_q};
+                                end
+                            end else begin
+                                sdot_k_q    <= sdot_k_q + 4'd1;
+                                sdot_addr_q <= sdot_addr_q + 32'd16;
+                            end
+                        end else begin
+                            sdot_d1_valid_q <= 1'b0;
+                        end
+
+                        // Stage 1 -> Stage 2
+                        sdot_d2_valid_q <= sdot_d1_valid_q;
+                        sdot_d2_row_q   <= sdot_d1_row_q;
+                        if (sdot_d1_valid_q) begin
+                            for (i = 0; i < 4; i = i + 1)
+                                sdot_p_q[i] <= sdot_p_comb[i];
+                        end
+
+                        // Stage 2 accumulate
+                        if (sdot_d2_valid_q) begin
+                            sdot_acc_q[sdot_d2_row_q] <= sdot_acc_q[sdot_d2_row_q] + sdot_dot32;
+                        end
+                    end
                 end
 `endif
 
