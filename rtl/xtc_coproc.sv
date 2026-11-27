@@ -413,8 +413,14 @@ module xtc_coproc (
     // =========================================================================
     // 7. XRQ / XRQ.R Datapath (Shared 17x32 Pipelined Multiplier, Exact 65-bit)
     // =========================================================================
+    `ifndef XTC_NO_FAST_RQ
+    localparam logic [4:0] RQ_LAST = 5'd4;
+    wire [1:0] rq_lane_sel = cnt_q[1:0];
+`else
+    localparam logic [4:0] RQ_LAST = 5'd8;
     wire [1:0] rq_lane_sel = cnt_q[2:1];
     wire       rq_hi_phase = cnt_q[0];
+`endif
 
     logic signed [31:0] rq_lane_val;
     always_comb begin
@@ -426,11 +432,34 @@ module xtc_coproc (
         endcase
     end
 
-    wire signed [16:0] rq_mul_a   = rq_hi_phase ? {rq_lane_val[31], rq_lane_val[31:16]}
-                                                : {1'b0, rq_lane_val[15:0]};
-    wire signed [48:0] rq_mul_res = $signed({{32{rq_mul_a[16]}}, rq_mul_a}) *
-                                    $signed({{17{rq_m_q[31]}}, rq_m_q});
+    `ifndef XTC_NO_FAST_RQ
 
+    wire signed [16:0] rq_lo_a =
+        {1'b0, rq_lane_val[15:0]};
+
+    wire signed [15:0] rq_hi_a =
+        $signed(rq_lane_val[31:16]);
+
+    wire signed [48:0] rq_mul_lo =
+        $signed({{32{rq_lo_a[16]}}, rq_lo_a}) *
+        $signed({{17{rq_m_q[31]}}, rq_m_q});
+
+    wire signed [47:0] rq_mul_hi =
+        $signed({{32{rq_hi_a[15]}}, rq_hi_a}) *
+        $signed({{16{rq_m_q[31]}}, rq_m_q});
+
+`else
+
+    wire signed [16:0] rq_mul_a =
+        rq_hi_phase
+        ? {rq_lane_val[31], rq_lane_val[31:16]}
+        : {1'b0, rq_lane_val[15:0]};
+
+    wire signed [48:0] rq_mul_res =
+        $signed({{32{rq_mul_a[16]}}, rq_mul_a}) *
+        $signed({{17{rq_m_q[31]}}, rq_m_q});
+
+`endif
     wire signed [64:0] rq_prod65   = $signed({{16{rq_plo_q[48]}}, rq_plo_q}) +
                                      $signed({rq_phi_q[47], rq_phi_q, 16'd0});
     wire [5:0]         rq_s_minus1 = rq_s_q - 6'd1;
@@ -674,7 +703,7 @@ module xtc_coproc (
             end
 
             S_RQ: begin
-                if (cnt_q == 5'd8) begin
+                if (cnt_q == RQ_LAST) begin
                     pcpi_ready     = 1'b1;
                     trace_vd_valid = 1'b1;
                     trace_vd_idx   = vd_q;
@@ -870,51 +899,78 @@ module xtc_coproc (
                 end
 
                 S_RQ: begin
-                    case (cnt_q)
-                        5'd0: begin
-                            rq_plo_q <= rq_mul_res;
-                            cnt_q    <= 5'd1;
-                        end
-                        5'd1: begin
-                            rq_phi_q <= rq_mul_res[47:0];
-                            cnt_q    <= 5'd2;
-                        end
-                        5'd2: begin
-                            rq_buf_q[7:0] <= rq_byte;
-                            rq_plo_q      <= rq_mul_res;
-                            cnt_q         <= 5'd3;
-                        end
-                        5'd3: begin
-                            rq_phi_q <= rq_mul_res[47:0];
-                            cnt_q    <= 5'd4;
-                        end
-                        5'd4: begin
-                            rq_buf_q[15:8] <= rq_byte;
-                            rq_plo_q       <= rq_mul_res;
-                            cnt_q          <= 5'd5;
-                        end
-                        5'd5: begin
-                            rq_phi_q <= rq_mul_res[47:0];
-                            cnt_q    <= 5'd6;
-                        end
-                        5'd6: begin
-                            rq_buf_q[23:16] <= rq_byte;
-                            rq_plo_q        <= rq_mul_res;
-                            cnt_q           <= 5'd7;
-                        end
-                        5'd7: begin
-                            rq_phi_q <= rq_mul_res[47:0];
-                            cnt_q    <= 5'd8;
-                        end
-                        5'd8: begin
-                            vrf[vd_q] <= rq_new_vec;
-                            state     <= S_IDLE;
-                        end
-                        default: begin
-                            state <= S_IDLE;
-                        end
-                    endcase
-                end
+
+`ifndef XTC_NO_FAST_RQ
+
+    if (cnt_q == 5'd4) begin
+        vrf[vd_q] <= rq_new_vec;
+        state     <= S_IDLE;
+    end else begin
+
+        rq_plo_q <= rq_mul_lo;
+        rq_phi_q <= rq_mul_hi;
+
+        case (cnt_q)
+            5'd1: rq_buf_q[7:0]   <= rq_byte;
+            5'd2: rq_buf_q[15:8]  <= rq_byte;
+            5'd3: rq_buf_q[23:16] <= rq_byte;
+            default: begin
+            end
+        endcase
+
+        cnt_q <= cnt_q + 5'd1;
+    end
+
+`else
+
+    case (cnt_q)
+        5'd0: begin
+            rq_plo_q <= rq_mul_res;
+            cnt_q    <= 5'd1;
+        end
+        5'd1: begin
+            rq_phi_q <= rq_mul_res[47:0];
+            cnt_q    <= 5'd2;
+        end
+        5'd2: begin
+            rq_buf_q[7:0] <= rq_byte;
+            rq_plo_q      <= rq_mul_res;
+            cnt_q         <= 5'd3;
+        end
+        5'd3: begin
+            rq_phi_q <= rq_mul_res[47:0];
+            cnt_q    <= 5'd4;
+        end
+        5'd4: begin
+            rq_buf_q[15:8] <= rq_byte;
+            rq_plo_q       <= rq_mul_res;
+            cnt_q          <= 5'd5;
+        end
+        5'd5: begin
+            rq_phi_q <= rq_mul_res[47:0];
+            cnt_q    <= 5'd6;
+        end
+        5'd6: begin
+            rq_buf_q[23:16] <= rq_byte;
+            rq_plo_q        <= rq_mul_res;
+            cnt_q           <= 5'd7;
+        end
+        5'd7: begin
+            rq_phi_q <= rq_mul_res[47:0];
+            cnt_q    <= 5'd8;
+        end
+        5'd8: begin
+            vrf[vd_q] <= rq_new_vec;
+            state     <= S_IDLE;
+        end
+        default: begin
+            state <= S_IDLE;
+        end
+    endcase
+
+`endif
+
+end
 
 `ifndef XTC_NO_SOFTMAX_OPT
                 S_SMNORM: begin
