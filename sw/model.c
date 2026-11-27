@@ -47,8 +47,14 @@ static void layer(int l, int t0, int n) {
     linear(X, n, D, W(l, L_WQ), D, RQ(l, L_RQ_Q), R, 0, Q);
     linear(X, n, D, W(l, L_WK), D, RQ(l, L_RQ_K), R, 0, kc[l] + D * t0);   // straight into the cache
     linear(X, n, D, W(l, L_WV), D, RQ(l, L_RQ_V), R, 0, V);
+#if USE_XTC && !defined(XTC_NO_VSCATTER)
+    for (int i = 0; i < n; i++)
+        __asm__ volatile (".insn r 0x7b, 2, 0, x0, %0, %1"
+                          :: "r"(V + D*i), "r"(vt[l] + t0 + i) : "memory");
+#else
     for (int i = 0; i < n; i++)
         for (int d = 0; d < D; d++) vt[l][CTX * d + t0 + i] = V[D * i + d];
+#endif
 
     for (int i = 0; i < n; i++)
         for (int h = 0; h < N_HEADS; h++) {

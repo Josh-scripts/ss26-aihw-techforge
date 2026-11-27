@@ -16,3 +16,7 @@ The team integrated and tested the resulting implementations using the provided 
 
 ## External References
 - Add any external papers, source code and technical resources actually used during development.
+
+OpenAI ChatGPT assisted with PROJ16 and VSCATTER RTL and firmware changes.
+
+ChatGPT assisted with the ATTN_UNROLL and RMS_LOAD firmware optimizations.

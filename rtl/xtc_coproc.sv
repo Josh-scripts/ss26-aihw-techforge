@@ -85,9 +85,42 @@ module xtc_coproc (
     wire dec_xsdot4  = 1'b0;
 `endif
 
+`ifndef XTC_NO_PROJ16
+`ifndef XTC_NO_STREAM_MV
+`define SS26_PROJ16_ENABLED
+`endif
+`endif
+`ifdef SS26_PROJ16_ENABLED
+    wire proj_opcode = opcode == 7'h7b && rd == 0;
+    wire proj_scale = proj_opcode && funct3 == 0 && funct7 == 0 && rs2 == 0;
+    wire proj_run = proj_opcode && funct3 == 1 && funct7[6:1] == 0;
+    logic proj_active;
+    logic [31:0] weight_ptr, param_ptr, norm_factor, raw_m;
+    logic [1:0] proj_lane;
+    // Fixed-width partial products keep the scale fold off the dot-product path.
+    logic [31:0] p00, p01, p10, p11;
+    logic [32:0] cross_sum;
+    logic [31:0] lo_saved, hi_saved;
+    logic [33:0] middle;
+    logic [31:0] high_part;
+    wire [31:0] folded = {high_part[30:0], middle[15]};
+`else
+    wire proj_active = 1'b0;
+    wire proj_scale = 1'b0;
+    wire proj_run = 1'b0;
+`endif
+`ifndef XTC_NO_VSCATTER
+    wire scatter = opcode == 7'h7b && funct3 == 2 && funct7 == 0 && rd == 0;
+    logic [127:0] scatter_data;
+    logic [31:0] scatter_src, scatter_dst;
+    logic [5:0] scatter_count;
+`else
+    wire scatter = 1'b0;
+`endif
+
     wire valid_insn = dec_xld | dec_xbcw | dec_xmac4 | dec_xaddb | dec_xrq | dec_xexp |
                       dec_xst | dec_xmvx | dec_xmax  | dec_xsum  | dec_xrcp | dec_xisqrt |
-                      dec_xmaskz | dec_xsmnorm | dec_xsdot4;
+                      dec_xmaskz | dec_xsmnorm | dec_xsdot4 | proj_scale | proj_run | scatter;
 
     // =========================================================================
     // FSM & Shared Pipeline / Iterative Registers
@@ -101,7 +134,9 @@ module xtc_coproc (
         S_ISQRT   = 4'd5,
         S_DONE    = 4'd6,
         S_SMNORM  = 4'd7,
-        S_SDOT    = 4'd8
+        S_SDOT    = 4'd8,
+        S_PARAM = 4'd9, S_PARAM_CAP = 4'd10,
+        S_SC_READ = 4'd11, S_SC_CAP = 4'd12, S_SC_WRITE = 4'd13
     } state_t;
 
     state_t      state;
@@ -670,6 +705,8 @@ module xtc_coproc (
                         trace_vd_idx   = vd;
                         trace_vd_data  = xmaskz_res;
 `endif
+                    end else if (proj_scale) begin
+                        pcpi_ready = 1;
                     end else if (dec_xmvx) begin
                         pcpi_ready = 1'b1;
                         pcpi_wr    = 1'b1;
@@ -708,6 +745,13 @@ module xtc_coproc (
                     trace_vd_valid = 1'b1;
                     trace_vd_idx   = vd_q;
                     trace_vd_data  = rq_new_vec;
+`ifdef SS26_PROJ16_ENABLED
+                    if (proj_active && proj_lane != 3) begin
+                        pcpi_ready = 0;
+                        pcpi_wait = 1;
+                        trace_vd_valid = 0;
+                    end
+`endif
                 end else begin
                     pcpi_wait = 1'b1;
                 end
@@ -733,6 +777,11 @@ module xtc_coproc (
                     trace_vd_valid = 1'b1;
                     trace_vd_idx   = vd_q;
                     trace_vd_data  = sdot_res;
+                    if (proj_active) begin
+                        pcpi_ready = 0;
+                        pcpi_wait = 1;
+                        trace_vd_valid = 0;
+                    end
                 end else begin
                     pcpi_wait = 1'b1;
                     if (!sdot_req_done_q) begin
@@ -744,6 +793,24 @@ module xtc_coproc (
             end
 `endif
 
+`ifdef SS26_PROJ16_ENABLED
+            S_PARAM, S_PARAM_CAP: begin
+                pcpi_wait = 1;
+                dtcm_b_req = state == S_PARAM;
+                dtcm_b_addr = param_ptr;
+            end
+`endif
+`ifndef XTC_NO_VSCATTER
+            S_SC_READ, S_SC_CAP, S_SC_WRITE: begin
+                dtcm_b_req = state != S_SC_CAP;
+                dtcm_b_we = state == S_SC_WRITE;
+                dtcm_b_addr = dtcm_b_we ? scatter_dst : scatter_src;
+                dtcm_b_wmask = 16'h1 << scatter_dst[3:0];
+                dtcm_b_wdata = {16{scatter_data[7:0]}};
+                pcpi_ready = dtcm_b_we && scatter_count == 63;
+                pcpi_wait = !pcpi_ready;
+            end
+`endif
             S_RCP, S_ISQRT: begin
                 pcpi_wait = 1'b1;
             end
@@ -762,9 +829,29 @@ module xtc_coproc (
     // =========================================================================
     // Sequential State Updates
     // =========================================================================
+`ifdef SS26_PROJ16_ENABLED
+    // Fold (uint32_t)m * r >> 31 while the 16 weight reads are in flight.
+    always_ff @(posedge clk) begin
+        if (state == S_SDOT && proj_active) begin
+            p00 <= raw_m[15:0] * norm_factor[15:0];
+            p01 <= raw_m[15:0] * norm_factor[31:16];
+            p10 <= raw_m[31:16] * norm_factor[15:0];
+            p11 <= raw_m[31:16] * norm_factor[31:16];
+            cross_sum <= {1'b0,p01} + {1'b0,p10};
+            lo_saved <= p00;
+            hi_saved <= p11;
+            middle <= {1'b0,cross_sum} + {18'd0,lo_saved[31:16]};
+            high_part <= hi_saved + {14'd0,middle[33:16]};
+        end
+    end
+`endif
     integer i;
     always_ff @(posedge clk or negedge rst_n) begin
         if (!rst_n) begin
+`ifdef SS26_PROJ16_ENABLED
+            proj_active <= 0;
+            norm_factor <= 0;
+`endif
             state       <= S_IDLE;
             vd_q        <= 4'd0;
             vs_q        <= 4'd0;
@@ -814,6 +901,26 @@ module xtc_coproc (
                     if (pcpi_valid && valid_insn) begin
                         vd_q <= vd;
 
+`ifdef SS26_PROJ16_ENABLED
+                        if (proj_scale) begin
+                            norm_factor <= pcpi_rs1;
+                        end else if (proj_run) begin
+                            proj_active <= 1;
+                            proj_lane <= 0;
+                            weight_ptr <= pcpi_rs1;
+                            param_ptr <= pcpi_rs2;
+                            r_q <= funct7[0];
+                            state <= S_PARAM;
+                        end else
+`endif
+`ifndef XTC_NO_VSCATTER
+                        if (scatter) begin
+                            scatter_src <= pcpi_rs1;
+                            scatter_dst <= pcpi_rs2;
+                            scatter_count <= 0;
+                            state <= S_SC_READ;
+                        end else
+`endif
                         if (dec_xld) begin
                             state <= S_XLD_CAP;
                         end else if (dec_xbcw) begin
@@ -888,6 +995,42 @@ module xtc_coproc (
                     end
                 end
 
+`ifdef SS26_PROJ16_ENABLED
+                S_PARAM: state <= S_PARAM_CAP;
+                S_PARAM_CAP: begin
+                    raw_m <= param_ptr[3] ? dtcm_b_rdata[95:64] : dtcm_b_rdata[31:0];
+                    rq_s_q <= param_ptr[3] ? dtcm_b_rdata[101:96] : dtcm_b_rdata[37:32];
+                    sdot_addr_q <= weight_ptr;
+                    sdot_row_base_q <= weight_ptr;
+                    sdot_stride_q <= 64;
+                    sdot_nchunks_m1_q <= 3;
+                    sdot_row_q <= 0;
+                    sdot_k_q <= 0;
+                    sdot_req_done_q <= 0;
+                    sdot_d1_valid_q <= 0;
+                    sdot_d2_valid_q <= 0;
+                    for (i=0; i<4; i=i+1) sdot_acc_q[i] <= 0;
+                    vd_q <= 1;
+                    state <= S_SDOT;
+                end
+`endif
+`ifndef XTC_NO_VSCATTER
+                S_SC_READ: state <= S_SC_CAP;
+                S_SC_CAP: begin
+                    scatter_data <= dtcm_b_rdata;
+                    state <= S_SC_WRITE;
+                end
+                S_SC_WRITE: begin
+                    scatter_data <= scatter_data >> 8;
+                    scatter_dst <= scatter_dst + 64;
+                    scatter_count <= scatter_count + 1'b1;
+                    if (scatter_count == 63) state <= S_IDLE;
+                    else if (scatter_count[3:0] == 15) begin
+                        scatter_src <= scatter_src + 16;
+                        state <= S_SC_READ;
+                    end
+                end
+`endif
                 S_XLD_CAP: begin
                     vrf[vd_q] <= dtcm_b_rdata;
                     state     <= S_IDLE;
@@ -970,6 +1113,18 @@ module xtc_coproc (
 
 `endif
 
+`ifdef SS26_PROJ16_ENABLED
+                    if (proj_active && cnt_q == RQ_LAST) begin
+                        if (proj_lane == 3) proj_active <= 0;
+                        else begin
+                            proj_lane <= proj_lane + 1'b1;
+                            weight_ptr <= weight_ptr + 256;
+                            param_ptr <= param_ptr + 8;
+                            state <= S_PARAM;
+                        end
+                    end
+`endif
+
 end
 
 `ifndef XTC_NO_SOFTMAX_OPT
@@ -992,6 +1147,7 @@ end
                             state     <= S_IDLE;
                         end
                     endcase
+
                 end
 `endif
 
@@ -999,7 +1155,17 @@ end
                 S_SDOT: begin
                     if (sdot_done) begin
                         vrf[vd_q] <= sdot_res;
-                        state     <= S_IDLE;
+                        state <= S_IDLE;
+`ifdef SS26_PROJ16_ENABLED
+                        if (proj_active) begin
+                            vs_q <= 1;
+                            vd_q <= 2;
+                            k_q <= proj_lane;
+                            cnt_q <= 0;
+                            rq_m_q <= norm_factor == 0 ? raw_m : folded;
+                            state <= S_RQ;
+                        end
+`endif
                     end else begin
                         // Stage 0 -> Stage 1
                         if (!sdot_req_done_q) begin
@@ -1074,4 +1240,6 @@ end
     end
 
 endmodule
-
+`ifdef SS26_PROJ16_ENABLED
+`undef SS26_PROJ16_ENABLED
+`endif

@@ -30,6 +30,20 @@ void matvec_xtc(const int8_t *x, int n_in, const int8_t *w, int n_out,
         XLD(V5, x, 16);
         XLD(V6, x, 32);
         XLD(V7, x, 48);
+#ifndef XTC_NO_PROJ16
+        __asm__ volatile (".insn r 0x7b, 0, 0, x0, %0, x0" :: "r"(r) : "memory");
+        for (int o = 0; o < n_out; o += 16) {
+            const int8_t *weights = w + o * 64;
+            const rq_t *params = rq + o / 4;
+            if (relu)
+                __asm__ volatile (".insn r 0x7b, 1, 1, x0, %0, %1"
+                                  :: "r"(weights), "r"(params) : "memory");
+            else
+                __asm__ volatile (".insn r 0x7b, 1, 0, x0, %0, %1"
+                                  :: "r"(weights), "r"(params) : "memory");
+            XST(V2, y, o);
+        }
+#else
         const int8_t *wp = w;
         for (int g = 0; g < n_out / 4; g += 4) {
             int32_t m0 = r ? fold_m(rq[g + 0].m, r) : rq[g + 0].m;
@@ -46,6 +60,7 @@ void matvec_xtc(const int8_t *x, int n_in, const int8_t *w, int n_out,
             if (relu) XRQ_R(V2, V1, m3, rq[g + 3].s, 3); else XRQ(V2, V1, m3, rq[g + 3].s, 3);
             XST(V2, y, 4 * g);
         }
+#endif
     } else if (n_in == 256) {
         int32_t acc[64] __attribute__((aligned(16)));
         XLD(V4, x, 0);   XLD(V5, x, 16);  XLD(V6, x, 32);  XLD(V7, x, 48);

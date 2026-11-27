@@ -39,6 +39,69 @@ void k_attn_pv(const int8_t *p,
 #if !defined(XTC_NO_ATTN_OPT) && \
     !defined(XTC_NO_STREAM_MV)
 
+#ifndef XTC_NO_ATTN_UNROLL
+// Four constant XRQ slots per output row avoid a runtime switch per group.
+#define SCORE_GROUP(slot) do {                                          \
+    XSDOT4(V1, keys + (slot) * 4 * CTX, CTX, 1, 0);                   \
+    XRQ(V2, V1, scale, shift, slot);                                   \
+} while (0)
+
+void k_attn_scores(const int8_t *q_h, const int8_t *kc_h, int t,
+                   const att_t *a, int8_t *s) {
+    prof(PROF_ATTENTION);
+    const int32_t scale = a->m_att;
+    const uint32_t shift = a->s_att;
+    XLD(V4, q_h, 0);
+
+    const int8_t *keys = kc_h;
+    int count = t + 1;
+    while (count >= 16) {
+        SCORE_GROUP(0);
+        SCORE_GROUP(1);
+        SCORE_GROUP(2);
+        SCORE_GROUP(3);
+        XST(V2, s, 0);
+        count -= 16;
+        s += 16;
+        // Advance only when another chunk is needed (kc_h can be an interior pointer).
+        if (count) keys += 16 * CTX;
+    }
+    if (count) {
+        XBC_W(V2, NEG128x4);
+        SCORE_GROUP(0);
+        if (count > 4) SCORE_GROUP(1);
+        if (count > 8) SCORE_GROUP(2);
+        if (count > 12) SCORE_GROUP(3);
+        XST(V2, s, 0);
+        for (int i = count; i < ((count + 3) & ~3); ++i)
+            s[i] = -128;
+    }
+    prof(PROF_OTHER);
+}
+#undef SCORE_GROUP
+
+void k_attn_pv(const int8_t *p, const int8_t *vt_h, int t,
+               const att_t *a, int8_t *out_h) {
+    prof(PROF_ATTENTION);
+    const int chunks = (t >> 4) + 1;
+    const int32_t scale = a->m_pv;
+    const uint32_t shift = a->s_pv;
+    XLD(V4, p, 0);
+    if (chunks >= 2) XLD(V5, p, 16);
+    if (chunks >= 3) XLD(V6, p, 32);
+    if (chunks >= 4) XLD(V7, p, 48);
+    XSDOT4(V1, vt_h, CTX, chunks, 0);
+    XRQ(V2, V1, scale, shift, 0);
+    XSDOT4(V1, vt_h + 4 * CTX, CTX, chunks, 0);
+    XRQ(V2, V1, scale, shift, 1);
+    XSDOT4(V1, vt_h + 8 * CTX, CTX, chunks, 0);
+    XRQ(V2, V1, scale, shift, 2);
+    XSDOT4(V1, vt_h + 12 * CTX, CTX, chunks, 0);
+    XRQ(V2, V1, scale, shift, 3);
+    XST(V2, out_h, 0);
+    prof(PROF_OTHER);
+}
+#else
 // Phase 2 ATTN_OPT:
 // Stream key rows directly from DTCM.
 void k_attn_scores(const int8_t *q_h,
@@ -111,6 +174,8 @@ void k_attn_pv(const int8_t *p,
 
     prof(PROF_OTHER);
 }
+
+#endif
 
 #else
 
