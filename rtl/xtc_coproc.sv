@@ -1,7 +1,6 @@
-// Xtc coprocessor for PicoRV32 — Timing & Area Optimized Base
+// Xtc coprocessor for PicoRV32 — Timing & Area Optimized Base + Phase 2 Extensions
 // Implements all 12 CUSTOM-0 / CUSTOM-1 instructions and traps all 28 reserved encodings.
-// DTCM port B returns a requested 128-bit row on the next cycle.
-// Vector writes are traced in the same cycle as pcpi_ready.
+// Phase 2 extensions live in CUSTOM-2 (0x5B) and are guarded by XTC_NO_* switches.
 
 module xtc_coproc (
     input  logic         clk,
@@ -71,8 +70,18 @@ module xtc_coproc (
     wire dec_xrcp   = is_c1 && (funct3 == 3'b100) && (funct7 == 7'd0) && (rs2 == 5'd0);
     wire dec_xisqrt = is_c1 && (funct3 == 3'b101) && (funct7 == 7'd0) && (rs2 == 5'd0);
 
+`ifndef XTC_NO_SOFTMAX_OPT
+    wire is_c2       = (opcode == 7'b1011011); // CUSTOM-2 (0x5B)
+    wire dec_xmaskz  = is_c2 && (funct3 == 3'b000) && !rd[4] && (funct7[6:4] == 3'd0) && (rs2 == 5'd0);
+    wire dec_xsmnorm = is_c2 && (funct3 == 3'b001) && !rd[4] && (funct7[6:4] == 3'd0) && (rs2 == 5'd0);
+`else
+    wire dec_xmaskz  = 1'b0;
+    wire dec_xsmnorm = 1'b0;
+`endif
+
     wire valid_insn = dec_xld | dec_xbcw | dec_xmac4 | dec_xaddb | dec_xrq | dec_xexp |
-                      dec_xst | dec_xmvx | dec_xmax  | dec_xsum  | dec_xrcp | dec_xisqrt;
+                      dec_xst | dec_xmvx | dec_xmax  | dec_xsum  | dec_xrcp | dec_xisqrt |
+                      dec_xmaskz | dec_xsmnorm;
 
     // =========================================================================
     // FSM & Shared Pipeline / Iterative Registers
@@ -84,7 +93,8 @@ module xtc_coproc (
         S_RQ      = 3'd3,
         S_RCP     = 3'd4,
         S_ISQRT   = 3'd5,
-        S_DONE    = 3'd6
+        S_DONE    = 3'd6,
+        S_SMNORM  = 3'd7
     } state_t;
 
     state_t      state;
@@ -98,12 +108,16 @@ module xtc_coproc (
     // XMAC4 Stage-1 -> Stage-2 pipeline registers (4 ch x 4 partial sums)
     logic signed [17:0] mac_p_q [0:15];
 
-    // XRQ shared 17x32 multiplier + accumulator registers
+    // XRQ shared 17x32 multiplier + accumulator registers (rq_m_q shared with XSMNORM)
     logic signed [31:0] rq_m_q;
     logic [5:0]         rq_s_q;
     logic signed [48:0] rq_plo_q;
     logic signed [47:0] rq_phi_q;
     logic [23:0]        rq_buf_q;
+
+`ifndef XTC_NO_SOFTMAX_OPT
+    logic [95:0]        sm_buf_q;
+`endif
 
     // XRCP iterative restoring divider registers
     logic [31:0] div_d_q;
@@ -362,7 +376,6 @@ module xtc_coproc (
                 assign mac_p_comb[gj*4 + gg] = $signed({s01[16], s01}) + $signed({s23[16], s23});
             end
 
-            // Stage 2: balanced sum of 4 registered partial sums + accumulate
             wire signed [18:0] t01 = $signed({mac_p_q[gj*4+0][17], mac_p_q[gj*4+0]}) +
                                      $signed({mac_p_q[gj*4+1][17], mac_p_q[gj*4+1]});
             wire signed [18:0] t23 = $signed({mac_p_q[gj*4+2][17], mac_p_q[gj*4+2]}) +
@@ -432,7 +445,7 @@ module xtc_coproc (
     /* verilator lint_on UNUSEDSIGNAL */
     wire        div_ge        = ~div_sub[33];
     wire [31:0] div_rem_after = div_ge ? div_sub[31:0] : div_rem_next[31:0];
-    wire [31:0] div_quot_next = {div_quot_q[30:0], div_ge};
+    wire [31:0] div_quot_next = {div_quot_q, div_ge};
 
     // =========================================================================
     // 9. XISQRT Iterative Restoring Square Root (single subtractor)
@@ -445,6 +458,65 @@ module xtc_coproc (
     wire        sqrt_ge        = ~sqrt_sub[19];
     wire [16:0] sqrt_rem_after = sqrt_ge ? sqrt_sub[16:0] : sqrt_rem_next[16:0];
     wire [15:0] sqrt_root_next = {sqrt_root_q[14:0], sqrt_ge};
+
+    // =========================================================================
+    // 10. Phase 2 SOFTMAX_OPT: XMASKZ (1 cycle) & XSMNORM (4 bytes/cycle)
+    // =========================================================================
+`ifndef XTC_NO_SOFTMAX_OPT
+    logic [15:0] xmaskz_en;
+    always_comb begin
+        case (pcpi_rs1[3:0])
+            4'd0:  xmaskz_en = 16'h0001;
+            4'd1:  xmaskz_en = 16'h0003;
+            4'd2:  xmaskz_en = 16'h0007;
+            4'd3:  xmaskz_en = 16'h000F;
+            4'd4:  xmaskz_en = 16'h001F;
+            4'd5:  xmaskz_en = 16'h003F;
+            4'd6:  xmaskz_en = 16'h007F;
+            4'd7:  xmaskz_en = 16'h00FF;
+            4'd8:  xmaskz_en = 16'h01FF;
+            4'd9:  xmaskz_en = 16'h03FF;
+            4'd10: xmaskz_en = 16'h07FF;
+            4'd11: xmaskz_en = 16'h0FFF;
+            4'd12: xmaskz_en = 16'h1FFF;
+            4'd13: xmaskz_en = 16'h3FFF;
+            4'd14: xmaskz_en = 16'h7FFF;
+            4'd15: xmaskz_en = 16'hFFFF;
+        endcase
+    end
+
+    logic [127:0] xmaskz_res;
+    genvar gmk;
+    generate
+        for (gmk = 0; gmk < 16; gmk = gmk + 1) begin : gen_xmaskz
+            assign xmaskz_res[gmk*8 +: 8] = xmaskz_en[gmk] ? v_vs_f7[gmk*8 +: 8] : 8'd0;
+        end
+    endgenerate
+
+    logic [31:0] sm_word_in;
+    always_comb begin
+        case (cnt_q[1:0])
+            2'd0: sm_word_in = v_vs_q[31:0];
+            2'd1: sm_word_in = v_vs_q[63:32];
+            2'd2: sm_word_in = v_vs_q[95:64];
+            2'd3: sm_word_in = v_vs_q[127:96];
+        endcase
+    end
+
+    wire [31:0] sm_r = rq_m_q;
+    wire [31:0] sm_word_out;
+    genvar gsm;
+    generate
+        for (gsm = 0; gsm < 4; gsm = gsm + 1) begin : gen_smnorm
+            wire [7:0]  sm_b = sm_word_in[gsm*8 +: 8];
+            wire [31:0] sm_p = {24'd0, sm_b} * sm_r;
+            /* verilator lint_off UNUSEDSIGNAL */
+            wire [31:0] sm_s = sm_p + 32'h0080_0000;
+            /* verilator lint_on UNUSEDSIGNAL */
+            assign sm_word_out[gsm*8 +: 8] = sm_s[31] ? 8'd127 : {1'b0, sm_s[30:24]};
+        end
+    endgenerate
+`endif
 
     // =========================================================================
     // Combinational Outputs (PCPI, DTCM Port B, Trace)
@@ -495,6 +567,13 @@ module xtc_coproc (
                         trace_vd_valid = 1'b1;
                         trace_vd_idx   = vd;
                         trace_vd_data  = xexp_res;
+`ifndef XTC_NO_SOFTMAX_OPT
+                    end else if (dec_xmaskz) begin
+                        pcpi_ready     = 1'b1;
+                        trace_vd_valid = 1'b1;
+                        trace_vd_idx   = vd;
+                        trace_vd_data  = xmaskz_res;
+`endif
                     end else if (dec_xmvx) begin
                         pcpi_ready = 1'b1;
                         pcpi_wr    = 1'b1;
@@ -508,7 +587,7 @@ module xtc_coproc (
                         pcpi_wr    = 1'b1;
                         pcpi_rd    = xsum_res;
                     end else begin
-                        // Multi-cycle ops: XMAC4, XRQ, XRCP, XISQRT
+                        // Multi-cycle ops: XMAC4, XRQ, XRCP, XISQRT, XSMNORM
                         pcpi_wait = 1'b1;
                     end
                 end
@@ -538,6 +617,19 @@ module xtc_coproc (
                     pcpi_wait = 1'b1;
                 end
             end
+
+`ifndef XTC_NO_SOFTMAX_OPT
+            S_SMNORM: begin
+                if (cnt_q == 5'd3) begin
+                    pcpi_ready     = 1'b1;
+                    trace_vd_valid = 1'b1;
+                    trace_vd_idx   = vd_q;
+                    trace_vd_data  = {sm_word_out, sm_buf_q};
+                end else begin
+                    pcpi_wait = 1'b1;
+                end
+            end
+`endif
 
             S_RCP, S_ISQRT: begin
                 pcpi_wait = 1'b1;
@@ -572,9 +664,12 @@ module xtc_coproc (
             rq_plo_q    <= 49'sd0;
             rq_phi_q    <= 48'sd0;
             rq_buf_q    <= 24'd0;
+`ifndef XTC_NO_SOFTMAX_OPT
+            sm_buf_q    <= 96'd0;
+`endif
             div_d_q     <= 32'd0;
             div_rem_q   <= 32'd0;
-            div_quot_q <= 31'd0;
+            div_quot_q  <= 31'd0;
             sqrt_rad_q  <= 32'd0;
             sqrt_rem_q  <= 17'd0;
             sqrt_root_q <= 16'd0;
@@ -596,6 +691,15 @@ module xtc_coproc (
                             vrf[vd] <= xaddb_res;
                         end else if (dec_xexp) begin
                             vrf[vd] <= xexp_res;
+`ifndef XTC_NO_SOFTMAX_OPT
+                        end else if (dec_xmaskz) begin
+                            vrf[vd] <= xmaskz_res;
+                        end else if (dec_xsmnorm) begin
+                            vs_q   <= vs_f7;
+                            rq_m_q <= $signed(pcpi_rs1);
+                            cnt_q  <= 5'd0;
+                            state  <= S_SMNORM;
+`endif
                         end else if (dec_xmac4) begin
                             for (i = 0; i < 16; i = i + 1)
                                 mac_p_q[i] <= mac_p_comb[i];
@@ -686,6 +790,29 @@ module xtc_coproc (
                     endcase
                 end
 
+`ifndef XTC_NO_SOFTMAX_OPT
+                S_SMNORM: begin
+                    case (cnt_q[1:0])
+                        2'd0: begin
+                            sm_buf_q[31:0] <= sm_word_out;
+                            cnt_q          <= 5'd1;
+                        end
+                        2'd1: begin
+                            sm_buf_q[63:32] <= sm_word_out;
+                            cnt_q           <= 5'd2;
+                        end
+                        2'd2: begin
+                            sm_buf_q[95:64] <= sm_word_out;
+                            cnt_q           <= 5'd3;
+                        end
+                        2'd3: begin
+                            vrf[vd_q] <= {sm_word_out, sm_buf_q};
+                            state     <= S_IDLE;
+                        end
+                    endcase
+                end
+`endif
+
                 S_RCP: begin
                     if (cnt_q == 5'd0) begin
                         done_rd_q <= div_quot_next;
@@ -721,3 +848,4 @@ module xtc_coproc (
     end
 
 endmodule
+

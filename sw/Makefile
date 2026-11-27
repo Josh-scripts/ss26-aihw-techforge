@@ -14,10 +14,10 @@ KERNELS := $(wildcard kernels/*.c)
 HEADERS := $(wildcard *.h kernels/*.h)
 MODEL   := crt0.S model.c $(KERNELS)
 
-.PHONY: all clean
+.PHONY: all clean FORCE
 all: bin/tiny_gpt.elf bin/baseline_sw.elf
 
-bin/tiny_gpt.elf: $(MODEL) $(HEADERS) link.ld
+bin/tiny_gpt.elf: $(MODEL) $(HEADERS) link.ld FORCE
 	@mkdir -p bin
 	$(CC) $(CFLAGS) -DUSE_XTC=1 $(LDFLAGS) -o $@ $(MODEL) $(LIBS)
 
@@ -27,3 +27,5 @@ bin/baseline_sw.elf: $(MODEL) $(HEADERS) link.ld
 
 clean:
 	rm -rf bin
+
+FORCE:

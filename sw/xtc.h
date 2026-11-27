@@ -108,4 +108,24 @@ static inline uint32_t xisqrt(uint32_t rs1) {
 #define XRCP(rs1)   xrcp(rs1)
 #define XISQRT(rs1) xisqrt(rs1)
 
+#ifndef XTC_NO_SOFTMAX_OPT
+/* CUSTOM-2 (opcode 0x5B): Phase 2 softmax acceleration */
+#define XMASKZ(vd, vs, rs1) \
+    __asm__ volatile(".insn r 0x5B, 0, %1, x%0, %2, x0" \
+                     : : "i"(vd), "i"(vs), "r"((uint32_t)(rs1)))
+#define XSMNORM(vd, vs, rs1) \
+    __asm__ volatile(".insn r 0x5B, 1, %1, x%0, %2, x0" \
+                     : : "i"(vd), "i"(vs), "r"((uint32_t)(rs1)))
+#endif
+
+#ifndef XTC_NO_SOFTMAX_OPT
+/* CUSTOM-2 (opcode 0x5B): Phase 2 softmax acceleration */
+#define XMASKZ(vd, vs, rs1) \
+    __asm__ volatile(".insn r 0x5B, 0, %1, x%0, %2, x0" \
+                     : : "i"(vd), "i"(vs), "r"((uint32_t)(rs1)))
+#define XSMNORM(vd, vs, rs1) \
+    __asm__ volatile(".insn r 0x5B, 1, %1, x%0, %2, x0" \
+                     : : "i"(vd), "i"(vs), "r"((uint32_t)(rs1)))
+#endif
+
 #endif /* XTC_H */
