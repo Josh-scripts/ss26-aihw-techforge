@@ -137,4 +137,19 @@ static inline uint32_t xisqrt(uint32_t rs1) {
                      : "memory")
 #endif
 
+#if !defined(XTC_NO_STREAM_MV) && !defined(XTC_NO_STREAM_MV_V2)
+/* CUSTOM-2 funct3=3: load one 16-byte extra activation slot (0..3). */
+#define XALD(slot, ptr, offset) \
+    __asm__ volatile(".insn r 0x5B, 3, 0, x%0, %1, %2" \
+                     : : "i"(slot), "r"((uint32_t)(ptr)), \
+                         "r"((uint32_t)(offset)) : "memory")
+
+/* CUSTOM-2 funct3=2, funct7=2: stream 4 rows, each 256 bytes. */
+#define XSDOT4_FULL(vd, w_ptr, stride) \
+    __asm__ volatile(".insn r 0x5B, 2, 2, x%0, %1, %2" \
+                     : : "i"(vd), "r"((uint32_t)(w_ptr)), \
+                         "r"((uint32_t)((((stride) & 0xFFF) << 4) | 15)) \
+                     : "memory")
+#endif
+
 #endif /* XTC_H */

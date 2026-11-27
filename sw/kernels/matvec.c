@@ -47,6 +47,29 @@ void matvec_xtc(const int8_t *x, int n_in, const int8_t *w, int n_out,
             XST(V2, y, 4 * g);
         }
     } else if (n_in == 256) {
+#ifndef XTC_NO_STREAM_MV_V2
+        // 192 bytes in V4..V15, 64 bytes in the four extra activation slots.
+        XLD(V4, x, 0);    XLD(V5, x, 16);   XLD(V6, x, 32);   XLD(V7, x, 48);
+        XLD(V8, x, 64);   XLD(V9, x, 80);   XLD(V10, x, 96);  XLD(V11, x, 112);
+        XLD(V12, x, 128); XLD(V13, x, 144); XLD(V14, x, 160); XLD(V15, x, 176);
+        XALD(0, x, 192); XALD(1, x, 208); XALD(2, x, 224); XALD(3, x, 240);
+        const int8_t *wp = w;
+        for (int g = 0; g < n_out / 4; g += 4) {
+            int32_t m0 = r ? fold_m(rq[g + 0].m, r) : rq[g + 0].m;
+            int32_t m1 = r ? fold_m(rq[g + 1].m, r) : rq[g + 1].m;
+            int32_t m2 = r ? fold_m(rq[g + 2].m, r) : rq[g + 2].m;
+            int32_t m3 = r ? fold_m(rq[g + 3].m, r) : rq[g + 3].m;
+            XSDOT4_FULL(V1, wp, 256); wp += 1024;
+            if (relu) XRQ_R(V2, V1, m0, rq[g + 0].s, 0); else XRQ(V2, V1, m0, rq[g + 0].s, 0);
+            XSDOT4_FULL(V1, wp, 256); wp += 1024;
+            if (relu) XRQ_R(V2, V1, m1, rq[g + 1].s, 1); else XRQ(V2, V1, m1, rq[g + 1].s, 1);
+            XSDOT4_FULL(V1, wp, 256); wp += 1024;
+            if (relu) XRQ_R(V2, V1, m2, rq[g + 2].s, 2); else XRQ(V2, V1, m2, rq[g + 2].s, 2);
+            XSDOT4_FULL(V1, wp, 256); wp += 1024;
+            if (relu) XRQ_R(V2, V1, m3, rq[g + 3].s, 3); else XRQ(V2, V1, m3, rq[g + 3].s, 3);
+            XST(V2, y, 4 * g);
+        }
+#else
         int32_t acc[64] __attribute__((aligned(16)));
         XLD(V4, x, 0);   XLD(V5, x, 16);  XLD(V6, x, 32);  XLD(V7, x, 48);
         XLD(V8, x, 64);  XLD(V9, x, 80);  XLD(V10, x, 96); XLD(V11, x, 112);
@@ -74,6 +97,7 @@ void matvec_xtc(const int8_t *x, int n_in, const int8_t *w, int n_out,
             if (relu) XRQ_R(V2, V1, m3, rq[g + 3].s, 3); else XRQ(V2, V1, m3, rq[g + 3].s, 3);
             XST(V2, y, 4 * g);
         }
+#endif
     } else {
         for (int g = 0; g < n_out / 4; g++) {
             XBC_W(V1, 0);

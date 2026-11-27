@@ -2,6 +2,12 @@
 // Implements all 12 CUSTOM-0 / CUSTOM-1 instructions and traps all 28 reserved encodings.
 // Phase 2 extensions live in CUSTOM-2 (0x5B) and are guarded by XTC_NO_* switches.
 
+`ifndef XTC_NO_STREAM_MV
+`ifndef XTC_NO_STREAM_MV_V2
+`define XTC_STREAM_MV_V2_ENABLED
+`endif
+`endif
+
 module xtc_coproc (
     input  logic         clk,
     input  logic         rst_n,
@@ -80,14 +86,27 @@ module xtc_coproc (
 `endif
 
 `ifndef XTC_NO_STREAM_MV
+`ifdef XTC_STREAM_MV_V2_ENABLED
+    // XALD: load one extra activation entry. XSDOT4_FULL: 16 chunks, no accumulation.
+    wire dec_xald = is_c2 && (funct3 == 3'b011) &&
+                    (rd[4:2] == 3'd0) && (funct7 == 7'd0);
+    wire dec_xsdot4 = is_c2 && (funct3 == 3'b010) && !rd[4] &&
+                      ((funct7[6:1] == 6'd0) ||
+                       ((funct7 == 7'd2) && (pcpi_rs2[3:0] == 4'd15)));
+`else
     wire dec_xsdot4  = is_c2 && (funct3 == 3'b010) && !rd[4] && (funct7[6:1] == 6'd0);
+`endif
 `else
     wire dec_xsdot4  = 1'b0;
 `endif
 
     wire valid_insn = dec_xld | dec_xbcw | dec_xmac4 | dec_xaddb | dec_xrq | dec_xexp |
                       dec_xst | dec_xmvx | dec_xmax  | dec_xsum  | dec_xrcp | dec_xisqrt |
-                      dec_xmaskz | dec_xsmnorm | dec_xsdot4;
+                      dec_xmaskz | dec_xsmnorm | dec_xsdot4
+`ifdef XTC_STREAM_MV_V2_ENABLED
+                      | dec_xald
+`endif
+                      ;
 
     // =========================================================================
     // FSM & Shared Pipeline / Iterative Registers
@@ -102,6 +121,9 @@ module xtc_coproc (
         S_DONE    = 4'd6,
         S_SMNORM  = 4'd7,
         S_SDOT    = 4'd8
+`ifdef XTC_STREAM_MV_V2_ENABLED
+        , S_XALD_CAP = 4'd9
+`endif
     } state_t;
 
     state_t      state;
@@ -141,6 +163,10 @@ module xtc_coproc (
     logic [1:0]         sdot_d2_row_q;
     logic signed [17:0] sdot_p_q [0:3];
     logic [31:0]        sdot_acc_q [0:3];
+`ifdef XTC_STREAM_MV_V2_ENABLED
+    logic [127:0]       act_extra_q [0:3];
+    logic               sdot_full_q;
+`endif
 `endif
 
     // XRCP iterative restoring divider registers
@@ -576,7 +602,13 @@ module xtc_coproc (
     // =========================================================================
 `ifndef XTC_NO_STREAM_MV
     wire [3:0]         sdot_x_idx = 4'd4 + sdot_d1_k_q;
+`ifdef XTC_STREAM_MV_V2_ENABLED
+    wire [127:0]       sdot_x_vec =
+        (sdot_full_q && sdot_d1_k_q >= 4'd12)
+        ? act_extra_q[sdot_d1_k_q[1:0]] : vrf[sdot_x_idx];
+`else
     wire [127:0]       sdot_x_vec = vrf[sdot_x_idx];
+`endif
     wire signed [17:0] sdot_p_comb [0:3];
 
     genvar gsd;
@@ -636,7 +668,11 @@ module xtc_coproc (
         case (state)
             S_IDLE: begin
                 if (pcpi_valid && valid_insn) begin
-                    if (dec_xld) begin
+                    if (dec_xld
+`ifdef XTC_STREAM_MV_V2_ENABLED
+                        || dec_xald
+`endif
+                    ) begin
                         pcpi_wait   = 1'b1;
                         dtcm_b_req  = 1'b1;
                         dtcm_b_we   = 1'b0;
@@ -694,6 +730,12 @@ module xtc_coproc (
                 trace_vd_idx   = vd_q;
                 trace_vd_data  = dtcm_b_rdata;
             end
+
+`ifdef XTC_STREAM_MV_V2_ENABLED
+            S_XALD_CAP: begin
+                pcpi_ready = 1'b1;
+            end
+`endif
 
             S_MAC_S2: begin
                 pcpi_ready     = 1'b1;
@@ -793,6 +835,11 @@ module xtc_coproc (
             sdot_d1_k_q       <= 4'd0;
             sdot_d2_valid_q   <= 1'b0;
             sdot_d2_row_q     <= 2'd0;
+`ifdef XTC_STREAM_MV_V2_ENABLED
+            sdot_full_q <= 1'b0;
+            for (i = 0; i < 4; i = i + 1)
+                act_extra_q[i] <= 128'd0;
+`endif
             for (i = 0; i < 4; i = i + 1) begin
                 sdot_p_q[i]   <= 18'sd0;
                 sdot_acc_q[i] <= 32'd0;
@@ -816,6 +863,10 @@ module xtc_coproc (
 
                         if (dec_xld) begin
                             state <= S_XLD_CAP;
+`ifdef XTC_STREAM_MV_V2_ENABLED
+                        end else if (dec_xald) begin
+                            state <= S_XALD_CAP;
+`endif
                         end else if (dec_xbcw) begin
                             vrf[vd] <= {4{pcpi_rs1}};
                         end else if (dec_xaddb) begin
@@ -833,6 +884,9 @@ module xtc_coproc (
 `endif
 `ifndef XTC_NO_STREAM_MV
                         end else if (dec_xsdot4) begin
+`ifdef XTC_STREAM_MV_V2_ENABLED
+                            sdot_full_q <= funct7[1];
+`endif
                             sdot_addr_q       <= {pcpi_rs1[31:4], 4'b0000};
                             sdot_row_base_q   <= {pcpi_rs1[31:4], 4'b0000};
                             sdot_stride_q     <= pcpi_rs2[15:4];
@@ -892,6 +946,13 @@ module xtc_coproc (
                     vrf[vd_q] <= dtcm_b_rdata;
                     state     <= S_IDLE;
                 end
+
+`ifdef XTC_STREAM_MV_V2_ENABLED
+                S_XALD_CAP: begin
+                    act_extra_q[vd_q[1:0]] <= dtcm_b_rdata;
+                    state <= S_IDLE;
+                end
+`endif
 
                 S_MAC_S2: begin
                     vrf[vd_q] <= mac_res;
@@ -1075,3 +1136,6 @@ end
 
 endmodule
 
+`ifdef XTC_STREAM_MV_V2_ENABLED
+`undef XTC_STREAM_MV_V2_ENABLED
+`endif
