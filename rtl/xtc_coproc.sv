@@ -100,10 +100,14 @@ module xtc_coproc (
     // Fixed-width partial products keep the scale fold off the dot-product path.
     logic [31:0] p00, p01, p10, p11;
     logic [32:0] cross_sum;
-    logic [31:0] lo_saved, hi_saved;
-    logic [33:0] middle;
-    logic [31:0] high_part;
-    wire [31:0] folded = {high_part[30:0], middle[15]};
+    logic [31:16] lo_saved;
+    logic [15:0] unused_lo_saved_low;
+    logic [31:0] hi_saved;
+    logic [33:15] middle;
+    logic [14:0] unused_middle_low;
+    logic [30:0] high_part;
+    logic unused_high_part_msb;
+    wire [31:0] folded = {high_part, middle[15]};
 `else
     wire proj_active = 1'b0;
     wire proj_scale = 1'b0;
@@ -838,10 +842,10 @@ module xtc_coproc (
             p10 <= raw_m[31:16] * norm_factor[15:0];
             p11 <= raw_m[31:16] * norm_factor[31:16];
             cross_sum <= {1'b0,p01} + {1'b0,p10};
-            lo_saved <= p00;
+            {lo_saved, unused_lo_saved_low} <= p00;
             hi_saved <= p11;
-            middle <= {1'b0,cross_sum} + {18'd0,lo_saved[31:16]};
-            high_part <= hi_saved + {14'd0,middle[33:16]};
+            {middle, unused_middle_low} <= {1'b0,cross_sum} + {18'd0,lo_saved};
+            {unused_high_part_msb, high_part} <= hi_saved + {14'd0,middle[33:16]};
         end
     end
 `endif
